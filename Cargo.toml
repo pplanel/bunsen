@@ -62,7 +62,7 @@ icu_locale_core = { version = "2.4.0", default-features = false, features = ["al
 icu_locale = "2.4.0"
 
 rand = "0.10.3"
-burn = { version = "0.22.1", default-features = false }
+burn = { version = "=0.23.0-pre.3", default-features = false }
 
 # Burn coupled-dependencies
 globwalk = "0.9.1"

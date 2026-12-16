@@ -91,6 +91,7 @@ fn read_tensors(
         .map_err(pytorch_store_error(path))?
         .values()
         .cloned()
+        .map(burn::store::StoreTensor::into_pack)
         .collect())
 }
 

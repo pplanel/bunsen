@@ -50,7 +50,7 @@ pub enum DeviceChoice {
     #[cfg(feature = "cuda")]
     Cuda,
 
-    /// Metal, through wgpu.
+    /// Metal, on cubecl's own Metal runtime: the system's default GPU.
     #[cfg(feature = "metal")]
     Metal,
 
@@ -129,8 +129,17 @@ impl BackendArgs {
             DeviceChoice::Flex => Device::flex(),
             #[cfg(feature = "cuda")]
             DeviceChoice::Cuda => Device::cuda(index.unwrap_or(0)),
+            // burn's native Metal device is the system's default GPU: it
+            // takes no index.
             #[cfg(feature = "metal")]
-            DeviceChoice::Metal => Device::metal(wgpu_kind(index)),
+            DeviceChoice::Metal => match index {
+                None => Device::metal(),
+                Some(index) => {
+                    return Err(BunsenError::unsupported(format!(
+                        "--device-index {index}: the metal backend runs on the system's default GPU"
+                    )));
+                }
+            },
             #[cfg(feature = "vulkan")]
             DeviceChoice::Vulkan => Device::vulkan(wgpu_kind(index)),
             #[cfg(feature = "wgpu")]
@@ -150,7 +159,7 @@ impl BackendArgs {
 
 /// The wgpu device kind for an index: the default adapter, or that discrete
 /// GPU.
-#[cfg(any(feature = "metal", feature = "vulkan", feature = "wgpu"))]
+#[cfg(any(feature = "vulkan", feature = "wgpu"))]
 fn wgpu_kind(index: Option<usize>) -> burn::tensor::DeviceKind {
     match index {
         None => burn::tensor::DeviceKind::DefaultDevice,

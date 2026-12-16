@@ -251,14 +251,14 @@ mod tests {
         impl ModuleAdapter for Record {
             fn adapt(
                 &self,
-                tensor: PackTensor,
+                tensor: burn::store::StoreTensor,
                 ctx: ModuleContext<'_>,
-            ) -> PackTensor {
+            ) -> burn::store::StoreTensor {
                 if let Some(module_type) = ctx.module_type() {
                     self.0
                         .lock()
                         .unwrap()
-                        .insert(tensor.name.clone(), module_type.to_string());
+                        .insert(tensor.name().to_string(), module_type.to_string());
                 }
                 tensor
             }

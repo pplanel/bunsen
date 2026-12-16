@@ -57,7 +57,7 @@ pub fn performance_device() -> Device {
 fn feature_performance_device() -> Device {
     cfg_select! {
         feature = "cuda" => Device::cuda(0),
-        feature = "metal" => Device::metal(burn::tensor::DeviceKind::DefaultDevice),
+        feature = "metal" => Device::metal(),
         feature = "vulkan" => Device::vulkan(burn::tensor::DeviceKind::DefaultDevice),
         feature = "wgpu" => Device::wgpu(burn::tensor::DeviceKind::DefaultDevice),
         _ => cpu_device(),

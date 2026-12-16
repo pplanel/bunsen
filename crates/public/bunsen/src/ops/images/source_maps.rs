@@ -9,6 +9,7 @@ use burn::{
         DType,
         module::interpolate,
         ops::{
+            CoordinateTransformMode,
             InterpolateMode,
             InterpolateOptions,
         },
@@ -133,9 +134,14 @@ pub fn try_maps_to_source(
         }
         interpolate(
             x,
-            InterpolateOptions::new(InterpolateMode::Bilinear)
-                .with_align_corners(align_corners)
-                .with_output_size(to),
+            InterpolateOptions::new(InterpolateMode::Bilinear {
+                coordinate_transform: if align_corners {
+                    CoordinateTransformMode::AlignCorners
+                } else {
+                    CoordinateTransformMode::HalfPixel
+                },
+            })
+            .with_output_size(to),
         )
     };
     let [height, width] = frame.size;

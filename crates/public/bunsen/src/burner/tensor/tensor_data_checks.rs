@@ -135,10 +135,7 @@ impl TensorDataCheckExt for TensorData {
 
                 // Data equality mostly depends on input quantization type, but
                 // we also check the scale layout
-                if q.value == q_other.value
-                    && q.block_size() == q_other.block_size()
-                    && q.scale_dtype() == q_other.scale_dtype()
-                {
+                if q.value == q_other.value && q.blocks == q_other.blocks {
                     self.try_assert_eq_elem::<i8>(other)
                 } else {
                     Err(ValueMismatch::Quantization {
