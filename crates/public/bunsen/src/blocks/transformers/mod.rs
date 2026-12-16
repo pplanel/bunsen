@@ -41,6 +41,10 @@
 //!   encoder-decoder layer with cross-attention.
 //! - [`head`]: [`LmHead`](head::LmHead), a language model's head: tied to the
 //!   token table or its own, with an optional slice, soft-cap and logits dtype.
+//! - [`hooks`]: [`ForwardHooks`](hooks::ForwardHooks), a seam in a decoder
+//!   stack's forward pass: a caller observes or replaces the tensor at a named
+//!   place ([`HookSite`](hooks::HookSite)) on the residual stream or inside a
+//!   layer, on the device.
 //! - [`mlp`]: [`TransformerFeedForward`](mlp::TransformerFeedForward), a
 //!   layer's position-wise feed-forward sublayer: a
 //!   [`BunsenMlp`](crate::blocks::mlp::BunsenMlp) (expand, activate, project
@@ -81,6 +85,7 @@ pub mod decoders;
 pub mod embedding;
 pub mod encoders;
 pub mod head;
+pub mod hooks;
 pub mod mixers;
 pub mod mlp;
 pub mod models;

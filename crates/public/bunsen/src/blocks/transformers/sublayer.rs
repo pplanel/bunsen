@@ -257,6 +257,33 @@ impl<M: Module> ResidualSublayer<M> {
         }
     }
 
+    /// The stream as the sublayer forks from it: `input(x)`. What
+    /// [`residual`](Self::residual) takes, and what [`join`](Self::join) adds
+    /// the residual to.
+    pub fn stream_input<const D: usize>(
+        &self,
+        x: Tensor<D>,
+    ) -> Tensor<D> {
+        Self::apply(&self.input, x)
+    }
+
+    /// The stream after the sublayer: `out(x + r)`, `x` the stream after
+    /// `input` ([`stream_input`](Self::stream_input)) and `r` the sublayer's
+    /// [`residual`](Self::residual) of it.
+    ///
+    /// [`residual_update_with`](Self::residual_update_with) is
+    /// `stream_input`, `residual` and this, in one call; taken apart, a
+    /// caller reaches the residual before it joins the stream.
+    pub fn join<const D: usize>(
+        &self,
+        x: Tensor<D>,
+        r: Tensor<D>,
+    ) -> Tensor<D> {
+        #[cfg(any(debug_assertions, test))]
+        Self::assert_residual_fits(&x.dims(), &r);
+        Self::apply(&self.out, x + r)
+    }
+
     /// The branch's input: `pre(x)`, `x` the stream after `input`.
     pub fn branch_input<const D: usize>(
         &self,

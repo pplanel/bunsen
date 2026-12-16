@@ -112,7 +112,7 @@ pub fn scaled_dot_product_attention(
     visible: Option<Tensor<3, Bool>>,
     config: ScaledDotProductAttentionOptions,
 ) -> Tensor<4> {
-    let [b, h_q, _t_q, d] = unpack_shape_contract!(["B", "H_q", "T_q", "D"], &q.dims());
+    let [b, d] = unpack_shape_contract!(["B", "H_q", "T_q", "D"], &q.dims(), &["B", "D"]);
     let [h_kv] = unpack_shape_contract!(
         ["B", "H_kv", "T_k", "D"],
         &k.dims(),
@@ -125,22 +125,173 @@ pub fn scaled_dot_product_attention(
         &v.dims(),
         &[("B", b), ("H_kv", h_kv), ("D", d)]
     );
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = h_kv;
 
-    let t_q = q.dims()[2];
-    let t_k = k.dims()[2];
-    if let Some(max) = config.max_scores {
-        let rows = (max / (b * h_q * t_k).max(1)).max(1);
-        if rows < t_q {
-            return sdpa_row_blocks(q, k, v, bias, mask, visible, config, rows);
-        }
+    if let Some(rows) = sdpa_block_rows(&q, &k, config) {
+        return sdpa_row_blocks(q, k, v, bias, mask, visible, config, rows);
     }
     let attn_weight = sdpa_attn_weight(q, k, bias, mask, visible, config);
+    sdpa_apply_weight(attn_weight, v, config)
+}
+
+/// [`scaled_dot_product_attention`], its weights handed to `on_weights`
+/// between its two halves: what it returns is applied to the values.
+///
+/// It computes what [`scaled_dot_product_attention`] computes, the same
+/// operations on the same blocks of query rows
+/// ([`max_scores`](ScaledDotProductAttentionOptions::max_scores)): with an
+/// `on_weights` that returns what it is handed, or a copy of it, the result
+/// is that function's, bit for bit. What it gives up is the bound on the
+/// scores' memory: the weights are handed over whole.
+///
+/// # Arguments
+/// - `q`, `k`, `v`, `bias`, `mask`, `visible`, `config`: as
+///   [`scaled_dot_product_attention`]'s.
+/// - `on_weights`: takes the `[B, H_q, T_q, T_kv]` weights
+///   ([`sdpa_attn_weight`]'s), and returns the weights to attend with, of the
+///   same shape.
+///
+/// # Returns
+/// - the `[B, H_q, T_q, D]` attention result.
+#[allow(clippy::too_many_arguments)]
+pub fn scaled_dot_product_attention_with(
+    q: Tensor<4>,
+    k: Tensor<4>,
+    v: Tensor<4>,
+    bias: Option<Tensor<3>>,
+    mask: Option<Tensor<2, Bool>>,
+    visible: Option<Tensor<3, Bool>>,
+    config: ScaledDotProductAttentionOptions,
+    on_weights: impl FnOnce(Tensor<4>) -> Tensor<4>,
+) -> Tensor<4> {
+    let Some(rows) = sdpa_block_rows(&q, &k, config) else {
+        let attn_weight = sdpa_attn_weight(q, k, bias, mask, visible, config);
+        return sdpa_apply_weight(on_weights(attn_weight), v, config);
+    };
+    // The blocks' weights, as the fused pass builds them; handed over whole;
+    // then each block's rows of what came back against the values, as the
+    // fused pass applies them.
+    let t_q = q.dims()[2];
+    let block_config = sdpa_block_config(config);
+    let weights = (0..t_q)
+        .step_by(rows)
+        .map(|start| {
+            let end = (start + rows).min(t_q);
+            sdpa_block_weight(&q, &k, &bias, &mask, &visible, config, start..end)
+        })
+        .collect::<Vec<_>>();
+    let weights = on_weights(Tensor::cat(weights, 2));
+    let blocks = (0..t_q)
+        .step_by(rows)
+        .map(|start| {
+            let end = (start + rows).min(t_q);
+            sdpa_apply_weight(
+                weights.clone().slice_dim(2, start..end),
+                v.clone(),
+                block_config,
+            )
+        })
+        .collect::<Vec<_>>();
+    Tensor::cat(blocks, 2)
+}
+
+/// The query rows one block of [`scaled_dot_product_attention`] builds
+/// scores for, when the config's
+/// [`max_scores`](ScaledDotProductAttentionOptions::max_scores) splits the
+/// queries; `None` when they run as one block.
+pub(crate) fn sdpa_block_rows(
+    q: &Tensor<4>,
+    k: &Tensor<4>,
+    config: ScaledDotProductAttentionOptions,
+) -> Option<usize> {
+    let [b, h_q, t_q, _] = q.dims();
+    let t_k = k.dims()[2];
+    let rows = (config.max_scores? / (b * h_q * t_k).max(1)).max(1);
+    (rows < t_q).then_some(rows)
+}
+
+/// The config of one block of query rows: the causal mask is the block's
+/// own rows of it ([`sdpa_block_weight`]), and a block is not split again.
+fn sdpa_block_config(config: ScaledDotProductAttentionOptions) -> ScaledDotProductAttentionOptions {
+    config.with_is_causal(false).with_max_scores(None)
+}
+
+/// The weights of the query rows `rows`, `[B, H_q, rows, T_k]`: those
+/// queries against every key, their slice of the bias and masks, and the
+/// causal mask as their rows of it.
+fn sdpa_block_weight(
+    q: &Tensor<4>,
+    k: &Tensor<4>,
+    bias: &Option<Tensor<3>>,
+    mask: &Option<Tensor<2, Bool>>,
+    visible: &Option<Tensor<3, Bool>>,
+    config: ScaledDotProductAttentionOptions,
+    rows: core::ops::Range<usize>,
+) -> Tensor<4> {
+    let t_k = k.dims()[2];
+    let (start, end) = (rows.start, rows.end);
+    let mut block_mask = mask.as_ref().map(|m| m.clone().slice_dim(0, start..end));
+    if config.is_causal {
+        // `sdpa_bias`'s causal mask, rows `start..end`: query `start + i`
+        // sees keys `0..=start + i`.
+        let causal = Tensor::<2, Int>::ones([end - start, t_k], &q.device())
+            .tril(start as i64)
+            .bool();
+        block_mask = Some(match block_mask {
+            Some(m) => m.bool_and(causal),
+            None => causal,
+        });
+    }
+    let block_visible = visible.as_ref().map(|vis| {
+        if vis.dims()[1] == 1 {
+            vis.clone()
+        } else {
+            vis.clone().slice_dim(1, start..end)
+        }
+    });
+    sdpa_attn_weight(
+        q.clone().slice_dim(2, start..end),
+        k.clone(),
+        bias.as_ref().map(|b| b.clone().slice_dim(1, start..end)),
+        block_mask,
+        block_visible,
+        sdpa_block_config(config),
+    )
+}
+
+/// Applies an attention weight to the values: the second half of
+/// [`scaled_dot_product_attention`], whose first is [`sdpa_attn_weight`].
+///
+/// Taken apart, a caller reaches the weights between the two: to keep them,
+/// or to attend with others.
+///
+/// # Arguments
+/// - `attn_weight`: the weights, as `[B, H_q, T_q, T_kv]`.
+/// - `v`: the value tensor, as `[B, H_v, T_kv, D]`.
+/// - `config`: attention config: its
+///   [`enable_gqa`](ScaledDotProductAttentionOptions::enable_gqa).
+///
+/// # Returns
+/// - the `[B, H_q, T_q, D]` attention result.
+pub fn sdpa_apply_weight(
+    attn_weight: Tensor<4>,
+    v: Tensor<4>,
+    config: ScaledDotProductAttentionOptions,
+) -> Tensor<4> {
+    let [b, h_q, t_q, t_k] =
+        unpack_shape_contract!(["B", "H_q", "T_q", "T_k"], &attn_weight.dims());
+    let [h_kv, d] = unpack_shape_contract!(
+        ["B", "H_kv", "T_k", "D"],
+        &v.dims(),
+        &["H_kv", "D"],
+        &[("B", b), ("T_k", t_k)]
+    );
 
     if config.enable_gqa && h_q != h_kv {
         // Each key/value head's `g` query heads as one `[g T_q, T_k]` block
         // of rows: the weights against the head's values, never repeated.
         let g = h_q / h_kv;
-        let t_k = attn_weight.dims()[3];
         return attn_weight
             .reshape([b, h_kv, g * t_q, t_k])
             .matmul(v)
@@ -151,8 +302,8 @@ pub fn scaled_dot_product_attention(
 }
 
 /// [`scaled_dot_product_attention`] in blocks of `rows` query rows: each
-/// block's queries against every key, its slice of the bias and masks, and the
-/// causal mask as the block's rows of it.
+/// block's weights ([`sdpa_block_weight`]) against the values, one block's
+/// scores alive at a time.
 #[allow(clippy::too_many_arguments)]
 fn sdpa_row_blocks(
     q: Tensor<4>,
@@ -165,41 +316,13 @@ fn sdpa_row_blocks(
     rows: usize,
 ) -> Tensor<4> {
     let t_q = q.dims()[2];
-    let t_k = k.dims()[2];
-    let device = q.device();
-    let block_config = config.with_is_causal(false).with_max_scores(None);
+    let block_config = sdpa_block_config(config);
     let blocks = (0..t_q)
         .step_by(rows)
         .map(|start| {
             let end = (start + rows).min(t_q);
-            let mut block_mask = mask.as_ref().map(|m| m.clone().slice_dim(0, start..end));
-            if config.is_causal {
-                // `sdpa_bias`'s causal mask, rows `start..end`: query
-                // `start + i` sees keys `0..=start + i`.
-                let causal = Tensor::<2, Int>::ones([end - start, t_k], &device)
-                    .tril(start as i64)
-                    .bool();
-                block_mask = Some(match block_mask {
-                    Some(m) => m.bool_and(causal),
-                    None => causal,
-                });
-            }
-            let block_visible = visible.as_ref().map(|vis| {
-                if vis.dims()[1] == 1 {
-                    vis.clone()
-                } else {
-                    vis.clone().slice_dim(1, start..end)
-                }
-            });
-            scaled_dot_product_attention(
-                q.clone().slice_dim(2, start..end),
-                k.clone(),
-                v.clone(),
-                bias.as_ref().map(|b| b.clone().slice_dim(1, start..end)),
-                block_mask,
-                block_visible,
-                block_config,
-            )
+            let weight = sdpa_block_weight(&q, &k, &bias, &mask, &visible, config, start..end);
+            sdpa_apply_weight(weight, v.clone(), block_config)
         })
         .collect::<Vec<_>>();
     Tensor::cat(blocks, 2)
@@ -628,6 +751,100 @@ mod tests {
             assert_tensors_close(&blocks, &whole, Tolerance::default());
             let one = attend(Some(b * h_q * t_k * t_q));
             assert_tensors_close(&one, &whole, Tolerance::default());
+        }
+    }
+
+    /// With its weights handed back as they came, or as a copy uploaded
+    /// again, [`scaled_dot_product_attention_with`] is
+    /// [`scaled_dot_product_attention`] bit for bit: as one block of query
+    /// rows and split into blocks, under each kind of mask.
+    ///
+    /// Under burn's fusion (the `fusion` feature) the two are held to
+    /// rounding on the device the tests compute on: weights handed over
+    /// whole end the kernel that built them, and the next rounds on its own.
+    #[test]
+    #[serial]
+    fn test_sdpa_with_weights_is_the_fused_pass() {
+        let (performance, _memory) = guarded_performance_device();
+        for (device, exact) in [
+            (cpu_device(), true),
+            (performance, cfg!(not(feature = "fusion"))),
+        ] {
+            let [b, h_q, h_kv, t_q, t_k, d] = [2, 4, 2, 7, 9, 8];
+            let q = seeded_tensor::<4>(1, [b, h_q, t_q, d], Distribution::Default, &device);
+            let k = seeded_tensor::<4>(2, [b, h_kv, t_k, d], Distribution::Default, &device);
+            let v = seeded_tensor::<4>(3, [b, h_kv, t_k, d], Distribution::Default, &device);
+            let bias = seeded_tensor::<3>(4, [h_q, t_q, t_k], Distribution::Default, &device);
+            // Every query sees key 0, so no row is blind.
+            let key_0 = Tensor::<1, Int>::arange(0..t_k as i64, &device).equal_elem(0);
+            let mask = seeded_tensor::<2>(5, [t_q, t_k], Distribution::Default, &device)
+                .greater_elem(-0.5)
+                .bool_or(key_0.clone().unsqueeze::<2>().expand([t_q, t_k]));
+            let per_query = seeded_tensor::<3>(6, [b, t_q, t_k], Distribution::Default, &device)
+                .greater_elem(-0.5)
+                .bool_or(key_0.clone().unsqueeze::<3>().expand([b, t_q, t_k]));
+            let shared = seeded_tensor::<3>(7, [b, 1, t_k], Distribution::Default, &device)
+                .greater_elem(-0.5)
+                .bool_or(key_0.unsqueeze::<3>().expand([b, 1, t_k]));
+            let bits = |t: &Tensor<4>| -> Vec<u32> {
+                tensor_to_vec_as::<f32, _>(t)
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect()
+            };
+            for (causal, visible) in [(true, None), (false, Some(per_query)), (true, Some(shared))]
+            {
+                // One block; 2 rows a block (4 blocks, the last of 1 row); a
+                // row a block.
+                for max_scores in [None, Some(b * h_q * t_k * 2), Some(1)] {
+                    let config = ScaledDotProductAttentionOptions::new()
+                        .with_is_causal(causal)
+                        .with_enable_gqa(true)
+                        .with_max_scores(max_scores);
+                    let fused = scaled_dot_product_attention(
+                        q.clone(),
+                        k.clone(),
+                        v.clone(),
+                        Some(bias.clone()),
+                        Some(mask.clone()),
+                        visible.clone(),
+                        config,
+                    );
+                    for upload in [false, true] {
+                        let mut handed = None;
+                        let through = scaled_dot_product_attention_with(
+                            q.clone(),
+                            k.clone(),
+                            v.clone(),
+                            Some(bias.clone()),
+                            Some(mask.clone()),
+                            visible.clone(),
+                            config,
+                            |weights| {
+                                handed = Some(weights.dims());
+                                if upload {
+                                    Tensor::from_data(weights.to_data(), &weights.device())
+                                } else {
+                                    weights
+                                }
+                            },
+                        );
+                        assert_eq!(handed, Some([b, h_q, t_q, t_k]));
+                        if !exact {
+                            assert_tensors_close(&through, &fused, Tolerance::default());
+                            continue;
+                        }
+                        let (through, fused) = (bits(&through), bits(&fused));
+                        assert!(
+                            through == fused,
+                            "causal {causal}, max_scores {max_scores:?}, upload {upload}: {} of \
+                             {} values differ",
+                            through.iter().zip(&fused).filter(|(a, b)| a != b).count(),
+                            fused.len(),
+                        );
+                    }
+                }
+            }
         }
     }
 

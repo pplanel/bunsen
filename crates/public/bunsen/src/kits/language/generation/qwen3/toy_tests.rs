@@ -20,10 +20,18 @@ use super::interop::transformers::{
     qwen3_config_from_path,
 };
 use crate::{
-    blocks::transformers::models::language_decoder::{
-        LmDecoderModel,
-        LmKvForwardHidden,
-        testing::LmToy,
+    blocks::transformers::{
+        decoders::stack::DecoderStackSides,
+        hooks::{
+            ForwardHooks,
+            HookPoint,
+            HookSite,
+        },
+        models::language_decoder::{
+            LmDecoderModel,
+            LmKvForwardHidden,
+            testing::LmToy,
+        },
     },
     burner::module::{
         ModuleInit,
@@ -121,6 +129,71 @@ fn check_forward(toy: &LmToy) {
     let hidden = model.forward_hidden(embeds, &r_emb, None);
     toy.fixture.assert_io("", "hidden", hidden.clone());
     toy.fixture.assert_io("", "logits", model.logits(hidden));
+}
+
+/// Hooks that keep the stream as each layer leaves it, and as the stack
+/// does.
+#[derive(Default)]
+struct StreamEnds {
+    /// Each layer's output, in order.
+    layers: Vec<Tensor<3>>,
+
+    /// The stack's output, after its final norm.
+    last: Option<Tensor<3>>,
+}
+
+impl ForwardHooks for StreamEnds {
+    fn wants(
+        &self,
+        point: &HookPoint,
+    ) -> bool {
+        matches!(point.site, HookSite::ResidPost | HookSite::ResidFinal)
+    }
+
+    fn hook3(
+        &mut self,
+        point: &HookPoint,
+        x: Tensor<3>,
+    ) -> Tensor<3> {
+        match point.site {
+            HookSite::ResidPost => self.layers.push(x.clone()),
+            _ => self.last = Some(x.clone()),
+        }
+        x
+    }
+}
+
+/// A hooked pass hands its hooks `transformers`' own stream: each layer's
+/// output as it leaves the layer, and the normalized hidden states after the
+/// last.
+#[test]
+#[serial]
+fn test_toy_hooked_forward() {
+    let (device, _memory) = guarded_performance_device();
+    for name in TOYS {
+        let toy = load_toy(name, &device);
+        let model = &toy.model;
+        let embeds = model.embed(toy.ids());
+        let r_emb = model.rotary(embeds.dims()[1], &toy.device);
+
+        let mut hooks = StreamEnds::default();
+        let hidden = model.decoder.stack.forward_hooked(
+            embeds,
+            &r_emb,
+            None,
+            None,
+            DecoderStackSides::default(),
+            &mut hooks,
+        );
+        toy.fixture.assert_io("", "layer0", hooks.layers[0].clone());
+        if toy.fixture.has("layer1") {
+            toy.fixture.assert_io("", "layer1", hooks.layers[1].clone());
+        }
+        toy.fixture
+            .assert_io("", "hidden", hooks.last.expect("the stack's output"));
+        toy.fixture.assert_io("", "hidden", hidden.clone());
+        toy.fixture.assert_io("", "logits", model.logits(hidden));
+    }
 }
 
 /// A toy whose token table is in chunks loads from the same checkpoint,
