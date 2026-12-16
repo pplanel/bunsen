@@ -210,8 +210,7 @@ impl PyramidResampleConfig {
         Self::Interpolate(
             Interpolate2dConfig::new()
                 .with_scale_factor(Some([factor, factor]))
-                .with_mode(InterpolateMode::Nearest)
-                .with_align_corners(false),
+                .with_mode(InterpolateMode::Nearest),
         )
     }
 }
@@ -1027,8 +1026,8 @@ mod tests {
         );
         assert!(matches!(up.mode, InterpolateMode::Nearest), "{up:?}");
         assert_eq!(
-            (up.scale_factor, up.output_size, up.align_corners),
-            (Some([3.0, 3.0]), None, false)
+            (up.scale_factor, up.output_size),
+            (Some([3.0, 3.0]), None)
         );
         ErrorMatcher::constraint()
             .constraint_on("PyramidResampleConfig", "Interpolate")
@@ -1040,8 +1039,9 @@ mod tests {
         PyramidResampleConfig::Interpolate(
             Interpolate2dConfig::new()
                 .with_scale_factor(Some([2.0, 2.0]))
-                .with_mode(InterpolateMode::Linear)
-                .with_align_corners(true),
+                .with_mode(InterpolateMode::Linear {
+                    coordinate_transform: burn::tensor::ops::CoordinateTransformMode::AlignCorners,
+                }),
         )
     }
 

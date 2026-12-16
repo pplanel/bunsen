@@ -152,11 +152,14 @@ pub enum DeviceRuntime {
     /// cubecl's CUDA runtime (`cubecl<cuda>`), whose kernels run with fast
     /// math and whose matmuls may round through TF32.
     Cuda,
+    /// cubecl's native Metal runtime (`cubecl<metal>`), burn's `metal`
+    /// feature: Metal without wgpu.
+    Metal,
     /// cubecl's wgpu runtime on Vulkan: SPIR-V under burn's `vulkan`
     /// feature, WGSL under `wgpu` alone.
     WgpuVulkan,
-    /// cubecl's wgpu runtime on Metal: MSL under burn's `metal` feature, WGSL
-    /// under `wgpu` alone.
+    /// cubecl's wgpu runtime on Metal: MSL under burn's `wgpu-msl` feature,
+    /// WGSL under `wgpu` alone.
     WgpuMetal,
     /// cubecl's wgpu runtime on DirectX 12, compiling WGSL.
     WgpuDx12,
@@ -173,12 +176,13 @@ pub enum DeviceRuntime {
 
 impl DeviceRuntime {
     /// Every backend, in [`index`](Self::index) order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Flex,
         Self::NdArray,
         Self::CubeCpu,
         Self::Hip,
         Self::Cuda,
+        Self::Metal,
         Self::WgpuVulkan,
         Self::WgpuMetal,
         Self::WgpuDx12,
@@ -223,6 +227,7 @@ impl DeviceRuntime {
     /// | `cubecl<cpu>` | [`CubeCpu`](Self::CubeCpu) |
     /// | `cubecl<hip>` | [`Hip`](Self::Hip) |
     /// | `cubecl<cuda>` | [`Cuda`](Self::Cuda) |
+    /// | `cubecl<metal>` | [`Metal`](Self::Metal) |
     /// | `cubecl<wgpu<spirv>>` | [`WgpuVulkan`](Self::WgpuVulkan) |
     /// | `cubecl<wgpu<msl>>` | [`WgpuMetal`](Self::WgpuMetal) |
     /// | `cubecl<wgpu<wgsl>>` | [`WGSL_PLATFORM_API`](Self::WGSL_PLATFORM_API) |
@@ -244,6 +249,7 @@ impl DeviceRuntime {
             (Some("cubecl"), Some("cpu"), _) => Self::CubeCpu,
             (Some("cubecl"), Some("hip"), _) => Self::Hip,
             (Some("cubecl"), Some("cuda"), _) => Self::Cuda,
+            (Some("cubecl"), Some("metal"), _) => Self::Metal,
             (Some("cubecl"), Some("wgpu"), Some("spirv")) => Self::WgpuVulkan,
             (Some("cubecl"), Some("wgpu"), Some("msl")) => Self::WgpuMetal,
             (Some("cubecl"), Some("wgpu"), Some("wgsl")) => Self::WGSL_PLATFORM_API,
@@ -286,7 +292,7 @@ const MAX_BUFFER_BYTES: BackendMap<Option<u64>> =
 ///
 /// assert!(BackendSet::GPU.contains(DeviceRuntime::Cuda));
 /// assert!(!BackendSet::GPU.contains(DeviceRuntime::CubeCpu));
-/// assert_eq!(BackendSet::CPU.union(BackendSet::GPU).len(), 10);
+/// assert_eq!(BackendSet::CPU.union(BackendSet::GPU).len(), 11);
 /// assert_eq!(
 ///     BackendSet::from(DeviceRuntime::Hip),
 ///     BackendSet::single(DeviceRuntime::Hip)
@@ -316,8 +322,14 @@ impl BackendSet {
     /// No backend.
     pub const EMPTY: Self = Self { bits: 0 };
     /// The GPU backends: [`Hip`](DeviceRuntime::Hip),
-    /// [`Cuda`](DeviceRuntime::Cuda) and [`WGPU`](Self::WGPU).
-    pub const GPU: Self = Self::of(&[DeviceRuntime::Hip, DeviceRuntime::Cuda]).union(Self::WGPU);
+    /// [`Cuda`](DeviceRuntime::Cuda), [`Metal`](DeviceRuntime::Metal) and
+    /// [`WGPU`](Self::WGPU).
+    pub const GPU: Self = Self::of(&[
+        DeviceRuntime::Hip,
+        DeviceRuntime::Cuda,
+        DeviceRuntime::Metal,
+    ])
+    .union(Self::WGPU);
     /// cubecl's wgpu runtime, on each graphics API:
     /// [`WgpuVulkan`](DeviceRuntime::WgpuVulkan),
     /// [`WgpuMetal`](DeviceRuntime::WgpuMetal),
@@ -532,8 +544,8 @@ impl BackendStack {
     /// On wgpu, the graphics API is the one the device names, or for a device
     /// that leaves it to cubecl (`WgpuBackend::Auto`), the one cubecl's
     /// automatic choice settles on: the API its runtime comes up on. A build
-    /// without bunsen's `wgpu`, `vulkan` or `metal` feature can't see the
-    /// device's, and reads it as [`parse`](Self::parse) does.
+    /// without bunsen's `wgpu` or `vulkan` feature can't see the device's,
+    /// and reads it as [`parse`](Self::parse) does.
     pub fn of(device: &Device) -> Self {
         let mut stack = Self::parse(&Dispatch::name(device.as_dispatch()));
         if BackendSet::WGPU.contains(stack.runtime)
@@ -556,10 +568,7 @@ impl BackendStack {
 
 /// The wgpu backend of `device`'s graphics API, or `None` for a device that is
 /// not wgpu's.
-#[cfg(all(
-    feature = "std",
-    any(feature = "metal", feature = "vulkan", feature = "wgpu")
-))]
+#[cfg(all(feature = "std", any(feature = "vulkan", feature = "wgpu")))]
 fn wgpu_api_of(device: &Device) -> Option<DeviceRuntime> {
     use std::sync::OnceLock;
 
@@ -602,10 +611,7 @@ fn wgpu_api_of(device: &Device) -> Option<DeviceRuntime> {
 }
 
 /// No wgpu device's API is visible to this build.
-#[cfg(not(all(
-    feature = "std",
-    any(feature = "metal", feature = "vulkan", feature = "wgpu")
-)))]
+#[cfg(not(all(feature = "std", any(feature = "vulkan", feature = "wgpu"))))]
 fn wgpu_api_of(device: &Device) -> Option<DeviceRuntime> {
     let _ = device;
     None
@@ -745,6 +751,8 @@ mod tests {
             ("dispatch<cubecl<hip>>", false, Hip, true, None),
             ("dispatch<fusion<cubecl<hip>>>", true, Hip, true, None),
             ("dispatch<cubecl<cuda>>", false, Cuda, true, None),
+            ("dispatch<cubecl<metal>>", false, Metal, true, None),
+            ("dispatch<fusion<cubecl<metal>>>", true, Metal, true, None),
             ("dispatch<fusion<cubecl<cuda>>>", true, Cuda, true, None),
             (
                 "dispatch<autodiff<fusion<cubecl<cuda>>>>",
@@ -847,10 +855,13 @@ mod tests {
         assert_eq!(members(BackendSet::CPU), [Flex, NdArray, CubeCpu]);
         let wgpu = [WgpuVulkan, WgpuMetal, WgpuDx12, WgpuGl, WgpuWebGpu];
         assert_eq!(members(BackendSet::WGPU), wgpu);
-        assert_eq!(members(BackendSet::GPU), [&[Hip, Cuda][..], &wgpu].concat());
+        assert_eq!(
+            members(BackendSet::GPU),
+            [&[Hip, Cuda, Metal][..], &wgpu].concat()
+        );
         assert_eq!(
             members(BackendSet::CUBECL),
-            [&[CubeCpu, Hip, Cuda][..], &wgpu].concat()
+            [&[CubeCpu, Hip, Cuda, Metal][..], &wgpu].concat()
         );
         assert!(BackendSet::WGPU.contains(DeviceRuntime::WGSL_PLATFORM_API));
         assert_eq!(members(BackendSet::ALL), DeviceRuntime::ALL);

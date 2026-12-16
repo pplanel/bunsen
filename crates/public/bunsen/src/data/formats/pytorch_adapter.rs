@@ -11,6 +11,7 @@ use burn::{
     store::{
         ModuleAdapter,
         ModuleContext,
+        StoreTensor,
         bridge,
         burn_pack::Tensor as PackTensor,
     },
@@ -85,26 +86,29 @@ fn param_name(name: &str) -> &str {
 impl ModuleAdapter for BunsenPyTorchToBurnAdapter {
     fn adapt(
         &self,
-        mut tensor: PackTensor,
+        tensor: StoreTensor,
         ctx: ModuleContext<'_>,
-    ) -> PackTensor {
+    ) -> StoreTensor {
         let Some(module_type) = ctx.module_type() else {
             return tensor;
         };
+        // The pack form: a tensor read as its checkpoint's view says, which
+        // this adapter's own transpose expects.
+        let mut tensor: PackTensor = tensor.into_pack();
         let param = param_name(&tensor.name).to_string();
         match Self::rule(module_type, &param, tensor.shape.len(), tensor.dtype) {
             (true, _) => {
                 let (name, dtype) = (tensor.name.clone(), tensor.dtype);
                 let shape = Shape::from([tensor.shape[1], tensor.shape[0]]);
-                bridge::map_data(tensor, name, dtype, shape, transpose_data)
+                bridge::map_data(tensor.into(), name, dtype, shape, transpose_data)
             }
             (false, Some(burn_name)) => {
                 let keep = tensor.name.len() - param.len();
                 tensor.name.truncate(keep);
                 tensor.name.push_str(burn_name);
-                tensor
+                tensor.into()
             }
-            (false, None) => tensor,
+            (false, None) => tensor.into(),
         }
     }
 

@@ -20,6 +20,9 @@ use std::{
     str::FromStr,
 };
 
+// TEMPORARY (burn 0.23 try): `BunsenBlame` is Linux-only here, and main's
+// HEAD fails `warnings = "deny"` on macOS without this. Revert before merging.
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use bunsen::errors::{
     BunsenBlame,
     BunsenError,

@@ -136,7 +136,7 @@ pub fn whisper_config_from_path(
                     path.display()
                 ))
             })?
-            .shape
+            .shape()
             .to_vec();
         if shape.len() == rank {
             Ok(shape)
@@ -184,7 +184,7 @@ pub fn load_whisper_tensors(
         .map_err(pytorch_store_error(path))?
         .iter()
         .map(|(name, tensor)| {
-            let mut tensor = tensor.clone();
+            let mut tensor = tensor.clone().into_pack();
             tensor.name = name.clone();
             tensor
         })

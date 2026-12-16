@@ -9,7 +9,6 @@ use alloc::{
 
 use burn::{
     config::Config,
-    module::Module,
     prelude::Tensor,
     tensor::Device,
 };
@@ -293,11 +292,15 @@ impl ModuleInit<MapSeq2d> for MapSeq2dConfig {
 ///
 /// Built (and validated) by [`Self::try_new`] or [`MapSeq2dConfig`].
 /// Implements [`MapSeq2dMeta`].
-#[derive(Module, Debug)]
+// Not the derive: this type closes the cycle `MapStep2d` and the steps that
+// hold a sequence make (`impl_cyclic_module_struct`).
+#[derive(Debug)]
 pub struct MapSeq2d {
     /// The steps, in order.
     pub steps: Vec<MapStep2d>,
 }
+
+crate::burner::module::cyclic_module::impl_cyclic_module_struct!(MapSeq2d { steps });
 
 impl MapSeq2dMeta for MapSeq2d {
     fn step_metas(&self) -> Vec<&dyn MapStep2dMeta> {

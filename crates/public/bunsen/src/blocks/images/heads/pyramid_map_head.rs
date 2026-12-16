@@ -578,9 +578,7 @@ mod tests {
         let to_finest = |x: Tensor<4>| {
             interpolate(
                 x,
-                InterpolateOptions::new(InterpolateMode::Nearest)
-                    .with_align_corners(false)
-                    .with_output_size([8, 12]),
+                InterpolateOptions::new(InterpolateMode::Nearest).with_output_size([8, 12]),
             )
         };
         let refined: Vec<_> = head

@@ -172,6 +172,7 @@
 pub mod reflection;
 
 mod canonical_keys;
+pub(crate) mod cyclic_module;
 mod dtype_traits;
 mod forward_module;
 mod gate;

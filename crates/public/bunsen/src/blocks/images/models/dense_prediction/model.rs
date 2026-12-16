@@ -384,7 +384,9 @@ impl ModuleInit<FusedDenseHead> for FusedDenseHeadConfig {
 ///
 /// Built by [`FusedDenseHeadConfig`].
 /// Implements [`FusedDenseHeadMeta`].
-#[derive(Module, Debug)]
+// Not the derive: this type closes the cycle it makes with `DenseHead`
+// (`impl_cyclic_module_struct`).
+#[derive(Debug)]
 pub struct FusedDenseHead {
     /// The fusion.
     pub fusion: PyramidFusion,
@@ -392,6 +394,8 @@ pub struct FusedDenseHead {
     /// The heads, in order.
     pub heads: Vec<DenseHead>,
 }
+
+crate::burner::module::cyclic_module::impl_cyclic_module_struct!(FusedDenseHead { fusion, heads });
 
 impl FusedDenseHeadMeta for FusedDenseHead {
     fn fusion_meta(&self) -> &dyn PyramidFusionMeta {
