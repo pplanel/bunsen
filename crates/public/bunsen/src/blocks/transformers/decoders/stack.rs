@@ -69,6 +69,13 @@ use crate::{
                 RotaryEmbeddingConfig,
                 RotarySet,
             },
+            hooks::{
+                ForwardHooks,
+                HookPoint,
+                HookScope,
+                HookSite,
+                hooked3,
+            },
             mixers::{
                 GatedDeltaNetMeta,
                 MixerSlotKind,
@@ -874,6 +881,30 @@ impl DecoderStack {
         )
     }
 
+    /// [`forward_cached`](Self::forward_cached), through `hooks`
+    /// ([`forward_hooked`](Self::forward_hooked)): a decode step a caller
+    /// observes or intervenes in. Every site's tensors are of `x`'s
+    /// positions alone, and each [`HookPoint::start`] is the cache's position
+    /// as the step began.
+    ///
+    /// # Panics
+    /// As [`forward_hooked`](Self::forward_hooked).
+    pub fn forward_cached_hooked(
+        &self,
+        x: Tensor<3>,
+        cache: &mut DecoderStackCache,
+        hooks: &mut dyn ForwardHooks,
+    ) -> Tensor<3> {
+        self.forward_hooked(
+            x,
+            &cache.rotary,
+            Some(&mut cache.cache),
+            Some(&mut cache.linear),
+            DecoderStackSides::default(),
+            hooks,
+        )
+    }
+
     /// The rotary tables for positions `0..seq_len`: [`rotary`](Self::rotary)'s
     /// first, then each of [`rotary_alts`](Self::rotary_alts), and which one
     /// each layer applies.
@@ -1050,8 +1081,9 @@ impl DecoderStack {
         );
         #[cfg(any(debug_assertions, test))]
         let shape = x.dims();
-        let mut states = Vec::with_capacity(self.layers.len());
-        let y = self.forward_tapped(x, r_emb, None, None, sides, Some(&mut states));
+        let mut tap = LayerOutputs(Vec::with_capacity(self.layers.len()));
+        let y = self.forward_scoped(x, r_emb, None, None, sides, Some(&mut tap));
+        let states = tap.0;
         // Every layer's output is the stream's shape.
         #[cfg(any(debug_assertions, test))]
         for state in &states {
@@ -1099,22 +1131,67 @@ impl DecoderStack {
         linear: Option<&mut DeltaNetCache>,
         sides: DecoderStackSides,
     ) -> Tensor<3> {
-        self.forward_tapped(x, r_emb, kv_cache, linear, sides, None)
+        self.forward_scoped(x, r_emb, kv_cache, linear, sides, None)
     }
 
-    /// [`forward_with_caches`](Self::forward_with_caches), pushing each
-    /// layer's output (before the final norm) onto `tap` when one is given.
+    /// [`forward_with_caches`](Self::forward_with_caches), through `hooks`:
+    /// a pass a caller observes or intervenes in
+    /// ([`blocks::transformers::hooks`](crate::blocks::transformers::hooks)).
+    ///
+    /// The stack's own sites are on the stream: entering the first layer
+    /// ([`HookSite::ResidIn`], after the input norm), entering and leaving
+    /// each layer ([`HookSite::ResidPre`], after the residual mix;
+    /// [`HookSite::ResidPost`], before a backout reads it) and after the
+    /// final norm ([`HookSite::ResidFinal`]). Each layer adds its own
+    /// ([`CausalDecoderBlock::forward_hooked`]). The pass goes on with what a
+    /// hook returns, so a change at one site reaches every later one; with
+    /// hooks that put back what they are handed, or the tensor another pass
+    /// over the same input had there, it is
+    /// [`forward_with_caches`](Self::forward_with_caches)'s, bit for bit
+    /// ([replaying a pass](crate::blocks::transformers::hooks#replaying-a-pass)).
+    ///
+    /// # Arguments
+    /// * `x` - `[batch, seq, d_model]`.
+    /// * `r_emb` - rotary tables covering positions `start..start + seq`.
+    /// * `kv_cache`, `linear` - the decode's caches, as
+    ///   [`forward_with_caches`](Self::forward_with_caches) takes them; without
+    ///   them, `start` is 0 and nothing is kept.
+    /// * `sides` - as [`forward_with`](Self::forward_with)'s.
+    /// * `hooks` - the pass's hooks.
+    ///
+    /// # Returns
+    /// `[batch, seq, d_model]`, normalized.
     ///
     /// # Panics
-    /// If a tap is given to a stack with attention-residual routes.
-    fn forward_tapped(
+    /// As [`forward_with_caches`](Self::forward_with_caches); if the stack
+    /// has attention-residual routes, whose layers write a bank rather than a
+    /// stream ([`forward_bank`](Self::forward_bank)); and if a hook returns a
+    /// tensor of another shape or dtype.
+    pub fn forward_hooked(
+        &self,
+        x: Tensor<3>,
+        r_emb: &RotarySet,
+        kv_cache: Option<&mut KVCache>,
+        linear: Option<&mut DeltaNetCache>,
+        sides: DecoderStackSides,
+        hooks: &mut dyn ForwardHooks,
+    ) -> Tensor<3> {
+        self.forward_scoped(x, r_emb, kv_cache, linear, sides, Some(hooks))
+    }
+
+    /// The forward pass, with or without hooks: every public forward's but
+    /// [`forward_bank`](Self::forward_bank).
+    ///
+    /// # Panics
+    /// If hooks are given to a stack with attention-residual routes.
+    fn forward_scoped(
         &self,
         x: Tensor<3>,
         r_emb: &RotarySet,
         mut kv_cache: Option<&mut KVCache>,
         mut linear: Option<&mut DeltaNetCache>,
         sides: DecoderStackSides,
-        mut tap: Option<&mut Vec<Tensor<3>>>,
+        mut hooks: Option<&mut dyn ForwardHooks>,
     ) -> Tensor<3> {
         if self.routes.is_some() {
             assert!(
@@ -1127,7 +1204,10 @@ impl DecoderStack {
                     && sides.cross.is_empty(),
                 "a stack with attention-residual routes takes no side inputs"
             );
-            assert!(tap.is_none(), "a stack with routes has no per-layer stream");
+            assert!(
+                hooks.is_none(),
+                "a stack with routes has no per-layer stream"
+            );
             return self.forward_bank(x, r_emb, kv_cache, linear).0;
         }
         let [batch, seq] = crate::contracts::unpack_shape_contract!(
@@ -1150,6 +1230,11 @@ impl DecoderStack {
             Some(norm) => norm.forward(x),
             None => x,
         };
+        // The sites of the whole stack are layer 0's.
+        let x = match hooks.as_deref_mut() {
+            Some(hooks) => HookScope::new(hooks, 0, start).apply3(HookSite::ResidIn, x),
+            None => x,
+        };
         let x0 = mix.resid_x0.is_some().then(|| x.clone());
         let mut backed_out = None;
         let mut x = x;
@@ -1158,36 +1243,54 @@ impl DecoderStack {
                 let at = |t: &Tensor<1>| t.clone().slice(s![i..i + 1]).unsqueeze::<3>();
                 x = x * at(resid) + x0.clone() * at(x0_lambdas);
             }
+            let mut scope = hooks
+                .as_deref_mut()
+                .map(|hooks| HookScope::new(hooks, i, start));
+            let mut scope = scope.as_mut();
+            x = hooked3(&mut scope, HookSite::ResidPre, x);
             let value_embed = value_embeds.get_mut(i).and_then(Option::take);
-            x = layer.forward_with_caches(
-                x,
-                r_emb.for_layer(i),
-                &mut kv_cache,
-                linear.as_deref_mut(),
-                DecoderSideInputs {
-                    cond: cond.clone(),
-                    attn: AttentionSides {
-                        value_embed,
-                        key_valid: key_valid.clone(),
-                        visible: visible.clone(),
-                    },
-                    cross: match layer.attn.branch.as_cross() {
-                        Some(_) => cross.clone(),
-                        None => CrossSides::default(),
-                    },
+            let sides = DecoderSideInputs {
+                cond: cond.clone(),
+                attn: AttentionSides {
+                    value_embed,
+                    key_valid: key_valid.clone(),
+                    visible: visible.clone(),
                 },
-            );
+                cross: match layer.attn.branch.as_cross() {
+                    Some(_) => cross.clone(),
+                    None => CrossSides::default(),
+                },
+            };
+            x = match scope.as_deref_mut() {
+                Some(scope) => layer.forward_hooked(
+                    x,
+                    r_emb.for_layer(i),
+                    &mut kv_cache,
+                    linear.as_deref_mut(),
+                    sides,
+                    scope,
+                ),
+                None => layer.forward_with_caches(
+                    x,
+                    r_emb.for_layer(i),
+                    &mut kv_cache,
+                    linear.as_deref_mut(),
+                    sides,
+                ),
+            };
+            x = hooked3(&mut scope, HookSite::ResidPost, x);
             if mix.backout.as_ref().is_some_and(|(at, _)| *at == i) {
                 backed_out = Some(x.clone());
-            }
-            if let Some(tap) = tap.as_deref_mut() {
-                tap.push(x.clone());
             }
         }
         if let (Some((_, lambda)), Some(mid)) = (&mix.backout, backed_out) {
             x = x - mid * lambda.clone().unsqueeze::<3>();
         }
         let y = self.norm.forward(x);
+        let y = match hooks {
+            Some(hooks) => HookScope::new(hooks, 0, start).apply3(HookSite::ResidFinal, y),
+            None => y,
+        };
 
         #[cfg(any(debug_assertions, test))]
         crate::contracts::assert_shape_contract_periodically!(
@@ -1323,6 +1426,28 @@ impl DecoderStack {
             .into_iter()
             .map(|w| w.expect("every layer visited"))
             .collect()
+    }
+}
+
+/// The hooks behind [`DecoderStack::forward_layers_with`]: each layer's
+/// output, in order, as the pass leaves it.
+struct LayerOutputs(Vec<Tensor<3>>);
+
+impl ForwardHooks for LayerOutputs {
+    fn wants(
+        &self,
+        point: &HookPoint,
+    ) -> bool {
+        point.site == HookSite::ResidPost
+    }
+
+    fn hook3(
+        &mut self,
+        _point: &HookPoint,
+        x: Tensor<3>,
+    ) -> Tensor<3> {
+        self.0.push(x.clone());
+        x
     }
 }
 

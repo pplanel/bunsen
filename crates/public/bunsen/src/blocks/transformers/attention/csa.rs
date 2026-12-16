@@ -82,6 +82,11 @@ use crate::{
                 talking_heads::TalkingHeads,
             },
             embedding::RotaryEmbedding,
+            hooks::{
+                HookScope,
+                HookSite,
+                hooked4,
+            },
         },
     },
     burner::{
@@ -100,6 +105,7 @@ use crate::{
         ScaledDotProductAttentionOptions,
         causal_window_visible,
         scaled_dot_product_attention,
+        scaled_dot_product_attention_with,
         sdpa_attn_weight,
         two_sided_window_visible,
         window_block_mask,
@@ -838,11 +844,17 @@ impl CausalSelfAttention {
     /// The attention's own sdpa options: the head grouping, the softmax's
     /// widening, the scores' scale and soft-cap.
     fn sdpa_config(&self) -> ScaledDotProductAttentionOptions {
-        ScaledDotProductAttentionOptions::new()
+        let options = ScaledDotProductAttentionOptions::new()
             .with_enable_gqa(self.gqa_enabled())
             .with_softmax_widening(self.softmax_widening)
             .with_scale(self.score_scale)
-            .with_softcap(self.attn_softcap)
+            .with_softcap(self.attn_softcap);
+        #[cfg(test)]
+        let options = match row_blocks::max_scores() {
+            Some(max_scores) => options.with_max_scores(Some(max_scores)),
+            None => options,
+        };
+        options
     }
 
     /// The values of `input`, `[B, H_kv, T, head_dim]`, with the value
@@ -1038,6 +1050,56 @@ impl CausalSelfAttention {
         kv_cache: &mut Option<&mut KVCache>,
         sides: AttentionSides,
     ) -> Tensor<3> {
+        self.forward_scoped(input, r_emb, kv_cache, sides, None)
+    }
+
+    /// [`forward_with`](Self::forward_with), through `hooks` at the
+    /// attention's sites: its queries ([`HookSite::HeadQ`]), its keys and
+    /// values for `input`'s positions ([`HookSite::HeadK`],
+    /// [`HookSite::HeadV`]: before they join the KV cache, so the cache keeps
+    /// what a hook returns), its weights ([`HookSite::Pattern`]) and its
+    /// result by head, before the output projection ([`HookSite::HeadZ`]).
+    ///
+    /// The pass is [`forward_with`](Self::forward_with)'s operations on what
+    /// the hooks return: with hooks that put back what they are handed, it is
+    /// that pass bit for bit. An attention whose pattern is wanted holds its
+    /// weights whole to hand them over
+    /// ([`scaled_dot_product_attention_with`]), which the plain pass never
+    /// does.
+    ///
+    /// # Arguments
+    /// - `input`: a `[B, T, D]` sequence.
+    /// - `r_emb`: a rotary embedding with len ``T``.
+    /// - `kv_cache`: optional KV cache.
+    /// - `sides`: as [`forward_with`](Self::forward_with)'s.
+    /// - `hooks`: the pass's hooks, in this attention's layer.
+    ///
+    /// # Returns
+    /// - `[B, T, D]` attention.
+    ///
+    /// # Panics
+    /// As [`forward_with`](Self::forward_with); and if a hook returns a
+    /// tensor of another shape or dtype.
+    pub fn forward_hooked(
+        &self,
+        input: Tensor<3>,
+        r_emb: &RotaryEmbedding,
+        kv_cache: &mut Option<&mut KVCache>,
+        sides: AttentionSides,
+        hooks: &mut HookScope<'_>,
+    ) -> Tensor<3> {
+        self.forward_scoped(input, r_emb, kv_cache, sides, Some(hooks))
+    }
+
+    /// The forward pass, with or without hooks: every public forward's.
+    fn forward_scoped(
+        &self,
+        input: Tensor<3>,
+        r_emb: &RotaryEmbedding,
+        kv_cache: &mut Option<&mut KVCache>,
+        sides: AttentionSides,
+        mut hooks: Option<&mut HookScope<'_>>,
+    ) -> Tensor<3> {
         let AttentionSides {
             value_embed,
             key_valid,
@@ -1063,8 +1125,11 @@ impl CausalSelfAttention {
 
         // B, H_?, T, D
 
-        let mut k = k;
-        let mut v = v;
+        // The keys and values of this pass's positions, before they join the
+        // cache: the cache keeps what a hook returns.
+        let q = hooked4(&mut hooks, HookSite::HeadQ, q);
+        let mut k = hooked4(&mut hooks, HookSite::HeadK, k);
+        let mut v = hooked4(&mut hooks, HookSite::HeadV, v);
 
         if let Some(kvc) = kv_cache {
             (k, v) = (*kvc).insert_kv(self.layer_index, k.clone(), v.clone());
@@ -1116,39 +1181,66 @@ impl CausalSelfAttention {
         };
 
         let cfg = self.sdpa_config().with_is_causal(is_causal);
+        #[cfg(test)]
+        if self.talking_heads.is_none()
+            && crate::ops::transformers::attention::sdpa_block_rows(&q, &k, cfg).is_some()
+        {
+            row_blocks::count();
+        }
         let bias = self.grid_bias(t_q, t_kv, FloatDType::from(q.dtype()));
 
+        // The weights are built apart from their use only where a hook wants
+        // them: the fused attention never holds them.
+        let pattern = hooks
+            .as_ref()
+            .is_some_and(|scope| scope.wants(HookSite::Pattern));
         let y = match &self.talking_heads {
             Some(heads) => {
                 assert!(
                     key_valid.is_none() && visible.is_none(),
                     "talking heads attend every key: no padding mask"
                 );
-                heads.attend(q, k, v, self.scale())
+                if pattern {
+                    let weights = heads.weights(q, k, self.scale());
+                    hooked4(&mut hooks, HookSite::Pattern, weights).matmul(v)
+                } else {
+                    heads.attend(q, k, v, self.scale())
+                }
             }
-            None => scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                bias,
-                attn_mask,
-                match (key_valid, visible) {
+            None => {
+                let visible = match (key_valid, visible) {
                     (None, visible) => visible,
                     (Some(valid), None) => Some(valid.unsqueeze_dim(1)),
                     (Some(valid), Some(visible)) => {
                         let shape = visible.shape();
                         Some(visible.bool_and(valid.unsqueeze_dim::<3>(1).expand(shape)))
                     }
-                },
-                cfg,
-            ),
-        }
-        .swap_dims(1, 2)
-        .reshape([
-            b as i32,
-            t_q as i32,
-            (self.n_heads() * self.head_dim()) as i32,
-        ]);
+                };
+                if pattern {
+                    scaled_dot_product_attention_with(
+                        q,
+                        k,
+                        v,
+                        bias,
+                        attn_mask,
+                        visible,
+                        cfg,
+                        |weights| hooked4(&mut hooks, HookSite::Pattern, weights),
+                    )
+                } else {
+                    scaled_dot_product_attention(q, k, v, bias, attn_mask, visible, cfg)
+                }
+            }
+        };
+        // B, H_q, T_q, head_dim: each head's result, before the output gate,
+        // the output norm and the output projection.
+        let y = hooked4(&mut hooks, HookSite::HeadZ, y)
+            .swap_dims(1, 2)
+            .reshape([
+                b as i32,
+                t_q as i32,
+                (self.n_heads() * self.head_dim()) as i32,
+            ]);
         let y = match (self.output_gate, gate) {
             (
                 Some(AttentionOutputGate::Elementwise | AttentionOutputGate::ElementwiseProjected),
@@ -1177,6 +1269,50 @@ impl CausalSelfAttention {
         );
 
         y
+    }
+}
+
+/// A test's hold on how many scores an attention builds in one block of
+/// query rows, so a layer small enough for a test attends in blocks
+/// ([`ScaledDotProductAttentionOptions::max_scores`], which a layer leaves at
+/// its default): a test's alone, and its thread's alone.
+#[cfg(test)]
+pub(crate) mod row_blocks {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        /// The budget every attention on this thread attends under, if a test
+        /// set one.
+        static MAX_SCORES: Cell<Option<usize>> = const { Cell::new(None) };
+
+        /// The attention forwards on this thread that split their query rows.
+        static SPLIT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The budget a test set for this thread, if any.
+    pub(super) fn max_scores() -> Option<usize> {
+        MAX_SCORES.get()
+    }
+
+    /// Counts an attention forward that split its query rows.
+    pub(super) fn count() {
+        SPLIT.set(SPLIT.get() + 1);
+    }
+
+    /// Runs `f` with every attention on this thread building at most
+    /// `max_scores` scores a block.
+    ///
+    /// # Returns
+    /// What `f` returned, and how many attention forwards in it split their
+    /// query rows.
+    pub(crate) fn with_max_scores<R>(
+        max_scores: Option<usize>,
+        f: impl FnOnce() -> R,
+    ) -> (R, usize) {
+        let (budget, split) = (MAX_SCORES.replace(max_scores), SPLIT.replace(0));
+        let result = f();
+        MAX_SCORES.set(budget);
+        (result, SPLIT.replace(split))
     }
 }
 

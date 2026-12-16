@@ -27,6 +27,11 @@ use crate::{
                 AdaptiveScaleMeta,
             },
             embedding::RotaryEmbedding,
+            hooks::{
+                HookScope,
+                HookSite,
+                hooked3,
+            },
             mixers::{
                 TokenMixer,
                 TokenMixerConfig,
@@ -469,6 +474,56 @@ impl CausalDecoderBlock {
         linear: Option<&mut DeltaNetCache>,
         sides: DecoderSideInputs,
     ) -> Tensor<3> {
+        self.forward_scoped(input, r_emb, kv_cache, linear, sides, None)
+    }
+
+    /// [`forward_with_caches`](Self::forward_with_caches), through `hooks`
+    /// at the block's sites: the token mixer's update as it joins the stream
+    /// ([`HookSite::AttnOut`]), the stream between the two sublayers
+    /// ([`HookSite::ResidMid`]) and the feed-forward's update as it joins the
+    /// stream ([`HookSite::MlpOut`]); and, in a block whose mixer is a
+    /// [`CausalSelfAttention`](crate::blocks::transformers::attention::csa::CausalSelfAttention),
+    /// at its attention's
+    /// ([`CausalSelfAttention::forward_hooked`](crate::blocks::transformers::attention::csa::CausalSelfAttention::forward_hooked)).
+    ///
+    /// A cross-attention block with nothing to attend is skipped whole, and
+    /// none of its sites fire.
+    ///
+    /// # Arguments
+    /// - `input`: a `[B, T, D]` input.
+    /// - `r_emb`: a `[1, T, 1, D/2]` embedding.
+    /// - `kv_cache`, `linear`: the decode's caches, if any.
+    /// - `sides`: as [`forward_with_caches`](Self::forward_with_caches)'s.
+    /// - `hooks`: the pass's hooks, in this block's layer.
+    ///
+    /// # Returns
+    /// - the `[B, T, D]` block output.
+    ///
+    /// # Panics
+    /// As [`forward_with_caches`](Self::forward_with_caches); and if a hook
+    /// returns a tensor of another shape or dtype.
+    pub fn forward_hooked(
+        &self,
+        input: Tensor<3>,
+        r_emb: &RotaryEmbedding,
+        kv_cache: &mut Option<&mut KVCache>,
+        linear: Option<&mut DeltaNetCache>,
+        sides: DecoderSideInputs,
+        hooks: &mut HookScope<'_>,
+    ) -> Tensor<3> {
+        self.forward_scoped(input, r_emb, kv_cache, linear, sides, Some(hooks))
+    }
+
+    /// The forward pass, with or without hooks: every public forward's.
+    fn forward_scoped(
+        &self,
+        input: Tensor<3>,
+        r_emb: &RotaryEmbedding,
+        kv_cache: &mut Option<&mut KVCache>,
+        linear: Option<&mut DeltaNetCache>,
+        sides: DecoderSideInputs,
+        mut hooks: Option<&mut HookScope<'_>>,
+    ) -> Tensor<3> {
         #[cfg(any(debug_assertions, test))]
         crate::burner::module::assert_input_dtype(self, input.dtype(), "causal decoder block");
         #[cfg(any(debug_assertions, test))]
@@ -493,10 +548,28 @@ impl CausalDecoderBlock {
         // Under a cross-attention mixer, a query that sees no source token
         // takes no feed-forward update.
         let seen = cross.seen_rows();
-        let x = self.attn.residual_update_with(input, |mixer, z| {
-            Self::run_mixer(mixer, z, r_emb, kv_cache, linear, attn, cross)
+        // Each sublayer's residual update, taken apart
+        // (`ResidualSublayer::residual_update_with`'s three steps), so a hook
+        // reaches the residual before it joins the stream.
+        let x = self.attn.stream_input(input);
+        let r = self.attn.residual(x.clone(), |mixer, z| {
+            Self::run_mixer(
+                mixer,
+                z,
+                r_emb,
+                kv_cache,
+                linear,
+                attn,
+                cross,
+                hooks.as_deref_mut(),
+            )
         });
-        let y = self.mlp.residual_update_with(x, |mlp, h| {
+        let r = hooked3(&mut hooks, HookSite::AttnOut, r);
+        let x = self.attn.join(x, r);
+        let x = hooked3(&mut hooks, HookSite::ResidMid, x);
+
+        let x = self.mlp.stream_input(x);
+        let r = self.mlp.residual(x.clone(), |mlp, h| {
             let r = self.run_mlp(mlp, h, cond);
             match &seen {
                 Some(seen) => {
@@ -506,6 +579,8 @@ impl CausalDecoderBlock {
                 None => r,
             }
         });
+        let r = hooked3(&mut hooks, HookSite::MlpOut, r);
+        let y = self.mlp.join(x, r);
         #[cfg(any(debug_assertions, test))]
         crate::contracts::assert_shape_contract_periodically!(
             ["B", "T", "D"],
@@ -557,6 +632,7 @@ impl CausalDecoderBlock {
                 linear,
                 sides,
                 CrossSides::default(),
+                None,
             )
         });
         #[cfg(any(debug_assertions, test))]
@@ -605,7 +681,9 @@ impl CausalDecoderBlock {
     }
 
     /// The token mixer on its normalized input `z`, through the cache of its
-    /// kind.
+    /// kind; and through `hooks`, when the pass has some and the mixer is an
+    /// attention with sites of its own.
+    #[allow(clippy::too_many_arguments)]
     fn run_mixer(
         mixer: &TokenMixer,
         z: Tensor<3>,
@@ -614,13 +692,17 @@ impl CausalDecoderBlock {
         linear: Option<&mut DeltaNetCache>,
         sides: AttentionSides,
         cross: CrossSides,
+        hooks: Option<&mut HookScope<'_>>,
     ) -> Tensor<3> {
         assert!(
             cross.is_empty() || mixer.as_cross().is_some(),
             "a cross-attention source for a block that does not cross-attend"
         );
         match mixer {
-            TokenMixer::Attention(attn) => attn.forward_with(z, r_emb, kv_cache, sides),
+            TokenMixer::Attention(attn) => match hooks {
+                Some(hooks) => attn.forward_hooked(z, r_emb, kv_cache, sides, hooks),
+                None => attn.forward_with(z, r_emb, kv_cache, sides),
+            },
             TokenMixer::Cross(attn) => {
                 assert!(
                     sides.value_embed.is_none()
