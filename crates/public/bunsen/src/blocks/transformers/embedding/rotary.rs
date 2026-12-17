@@ -781,6 +781,18 @@ impl RotaryEmbedding {
         if rotary_dim == 0 {
             return input;
         }
+        if rotary_dim == self.head_dim()
+            && let Some(output) = crate::ops::embedding::try_fused_rope(
+                &input,
+                &self.cos,
+                &self.sin,
+                self.direction == RotaryDirection::Forward,
+                self.pair_layout == RotaryPairLayout::Interleaved,
+                self.widening.compute(input.dtype()) != input.dtype(),
+            )
+        {
+            return output;
+        }
         let pass =
             (rotary_dim < self.head_dim()).then(|| input.clone().slice_dim(3, s![rotary_dim..]));
         let rotated = self.widening.around(input.dtype(), |w| {

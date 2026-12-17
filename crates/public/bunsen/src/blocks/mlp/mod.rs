@@ -18,6 +18,7 @@
 
 mod gated;
 mod plain;
+mod swiglu_kernel;
 
 pub use gated::*;
 pub use plain::*;

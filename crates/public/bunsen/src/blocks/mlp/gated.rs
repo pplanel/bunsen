@@ -155,8 +155,18 @@ impl BunsenGatedMlp {
             &x.dims(),
             &[("d_model", self.d_model())]
         );
-        let gate = self.act.forward(self.gate_proj.forward(x.clone()));
-        let y = self.down_proj.forward(gate * self.up_proj.forward(x));
+        let gated = if matches!(self.act, BunsenActivation::Silu(_)) {
+            let gate = self.gate_proj.forward(x.clone());
+            let up = self.up_proj.forward(x);
+            match super::swiglu_kernel::try_fused_silu_mul(&gate, &up) {
+                Some(fused) => fused,
+                None => self.act.forward(gate) * up,
+            }
+        } else {
+            let gate = self.act.forward(self.gate_proj.forward(x.clone()));
+            gate * self.up_proj.forward(x)
+        };
+        let y = self.down_proj.forward(gated);
         #[cfg(any(debug_assertions, test))]
         crate::contracts::assert_shape_contract_periodically!(
             [..., "d_model"],

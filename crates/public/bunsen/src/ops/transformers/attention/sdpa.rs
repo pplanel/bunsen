@@ -367,7 +367,7 @@ pub fn sdpa_attn_weight(
     let dtype = q.dtype();
 
     let scale_factor = config.scale.unwrap_or(1.0 / (q.dims()[3] as f64).sqrt());
-    let scores = if config.enable_gqa && h_q != h_k {
+    let raw_scores = if config.enable_gqa && h_q != h_k {
         // Query head `h` attends with key head `h / g`: a key head's `g`
         // query heads, grouped as rows against its keys, which are never
         // repeated to the query heads.
@@ -377,7 +377,19 @@ pub fn sdpa_attn_weight(
             .reshape([b, h_q, t_q, t_k])
     } else {
         q.matmul(k.swap_dims(2, 3))
-    } * scale_factor;
+    };
+    if !config.is_causal
+        && bias.is_none()
+        && mask.is_none()
+        && visible.is_none()
+        && config.softcap.is_none()
+        && config.dropout.is_none()
+        && let Some(attn_weight) =
+            super::try_fused_scaled_softmax(&raw_scores, scale_factor as f32)
+    {
+        return attn_weight;
+    }
+    let scores = raw_scores * scale_factor;
     // Capped in the scores' dtype, before the softmax's cast, as
     // `transformers`' eager attention caps them.
     let scores = match config.softcap {

@@ -92,6 +92,7 @@ mod kv_cache;
 mod length_mask;
 mod rel_pos;
 mod sdpa;
+mod softmax_kernel;
 
 pub use attend::*;
 pub use causal_mask::*;
@@ -99,6 +100,7 @@ pub use kv_cache::*;
 pub use length_mask::*;
 pub use rel_pos::*;
 pub use sdpa::*;
+pub use softmax_kernel::*;
 
 #[cfg(all(any(test, feature = "testing"), feature = "store"))]
 pub mod testing;

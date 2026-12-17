@@ -27,12 +27,14 @@
 
 mod fourier;
 mod inverse;
+mod rope_kernel;
 mod rotary_tables;
 mod sinusoids;
 mod timestep;
 
 pub use fourier::*;
 pub use inverse::*;
+pub use rope_kernel::*;
 pub use rotary_tables::*;
 pub use sinusoids::*;
 pub use timestep::*;
