@@ -450,6 +450,9 @@ fn rms_forward<const D: usize>(
     norm: &RmsNorm,
     input: Tensor<D>,
 ) -> Tensor<D> {
+    if crate::ops::norm::has_rms_norm_kernel(&input.device()) {
+        return crate::ops::norm::rms_norm_gained(input, norm.gamma.val(), norm.epsilon as f32);
+    }
     let dtype = input.dtype();
     RmsNormOptions::default()
         .with_eps(norm.epsilon as f32)

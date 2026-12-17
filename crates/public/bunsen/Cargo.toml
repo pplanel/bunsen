@@ -313,6 +313,7 @@ cube-kernels = [
     "burn/extension",
     "dep:burn-cubecl",
     "dep:cubecl",
+    "dep:cubek",
 ]
 
 
@@ -372,6 +373,7 @@ burn-backend = { version = "=0.23.0-pre.3", default-features = false }
 burn-dispatch = { version = "=0.23.0-pre.3", default-features = false }
 burn-cubecl = { version = "=0.23.0-pre.3", default-features = false, optional = true }
 cubecl = { version = "=0.12.0-pre.3", default-features = false, optional = true }
+cubek = { version = "=0.4.0-pre.3", default-features = false, features = ["rms-norm"], optional = true }
 
 # burner-locked public deps:
 hashbrown = { workspace = true }
